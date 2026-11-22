@@ -20,6 +20,12 @@
 #include "../Utilities/snes_ntsc.h"
 #include "../Utilities/FolderUtilities.h"
 #include "../Utilities/HexUtilities.h"
+#ifdef HAVE_ORE
+#include <cstring>
+#include <strings.h>
+#include <vector>
+#include <smelt.h>
+#endif
 
 #define DEVICE_NONE               RETRO_DEVICE_NONE
 #define DEVICE_AUTO               RETRO_DEVICE_JOYPAD
@@ -62,6 +68,69 @@ extern "C" {
 			logCallback(level, message);
 		}
 	}
+
+#ifdef HAVE_ORE
+	// Read an ORE, oxyromon's ROM format, through libsmelt as the ROM it holds.
+	// The cartridge type comes from the file extension, so the ROM is named
+	// after the platform the ORE was written as; the rest of the name, which
+	// saves and the game database go by, stays the .ore's.
+	static bool LoadOreRom(const string &path, VirtualFile &out)
+	{
+		struct smelt_ingot *ingot = nullptr;
+		uint64_t size = 0;
+		char platform[32];
+		size_t platformLen = sizeof(platform);
+		if(smelt_open(path.c_str(), nullptr, &ingot) != SMELT_OK ||
+			smelt_logical_size(ingot, &size) != SMELT_OK ||
+			smelt_platform(ingot, platform, &platformLen) != SMELT_OK) {
+			logMessage(RETRO_LOG_ERROR, ("ORE " + path + ": " + smelt_last_error() + "\n").c_str());
+			smelt_close(ingot);
+			return false;
+		}
+
+		const char *ext = nullptr;
+		if(strcmp(platform, "snes") == 0) {
+			ext = ".sfc";
+		} else if(strcmp(platform, "gb") == 0) {
+			ext = ".gb";
+		} else if(strcmp(platform, "gbc") == 0) {
+			ext = ".gbc";
+		} else if(strcmp(platform, "satellaview") == 0) {
+			ext = ".bs";
+		}
+		if(!ext) {
+			logMessage(RETRO_LOG_ERROR, ("ORE " + path + " is a " + platform + " ROM, which Mesen-S does not run\n").c_str());
+			smelt_close(ingot);
+			return false;
+		}
+
+		// The largest SNES and Game Boy carts are 8 MiB, plus a copier header
+		if(size == 0 || size > (16u << 20)) {
+			std::stringstream message;
+			message << "ORE " << path << " holds " << size << " bytes, too many for a " << platform << " ROM\n";
+			logMessage(RETRO_LOG_ERROR, message.str().c_str());
+			smelt_close(ingot);
+			return false;
+		}
+
+		std::vector<uint8_t> rom(size);
+		bool read = (smelt_read(ingot, 0, rom.data(), (size_t)size) == SMELT_OK);
+		smelt_close(ingot);
+		if(!read) {
+			logMessage(RETRO_LOG_ERROR, ("ORE " + path + ": " + smelt_last_error() + "\n").c_str());
+			return false;
+		}
+
+		out = VirtualFile(rom.data(), rom.size(), path.substr(0, path.size() - 4) + ext);
+		return true;
+	}
+
+	static bool IsOre(const char *path)
+	{
+		size_t len = path ? strlen(path) : 0;
+		return len >= 4 && strcasecmp(path + len - 4, ".ore") == 0;
+	}
+#endif
 
 	RETRO_API unsigned retro_api_version()
 	{
@@ -700,7 +769,17 @@ extern "C" {
 		_console->GetSettings()->SetControllerType(2, ControllerType::None);
 		_console->GetSettings()->SetControllerType(3, ControllerType::None);*/
 
-		VirtualFile romData(game->data, game->size, game->path);
+		VirtualFile romData;
+#ifdef HAVE_ORE
+		// need_fullpath is off, so game->data holds the .ore's own bytes; the
+		// frontend still passes the path, which is what libsmelt reads
+		if(IsOre(game->path)) {
+			if(!LoadOreRom(game->path, romData)) {
+				return false;
+			}
+		} else
+#endif
+		romData = VirtualFile(game->data, game->size, game->path);
 		VirtualFile patch;
 		bool result = _console->LoadRom(romData, patch);
 
@@ -749,7 +828,11 @@ extern "C" {
 		info->library_name = "Mesen-S";
 		info->library_version = _mesenVersion.c_str();
 		info->need_fullpath = false;
+#ifdef HAVE_ORE
+		info->valid_extensions = "sfc|smc|fig|swc|gb|gbc|bs|ore";
+#else
 		info->valid_extensions = "sfc|smc|fig|swc|gb|gbc|bs";
+#endif
 		info->block_extract = false;
 	}
 
